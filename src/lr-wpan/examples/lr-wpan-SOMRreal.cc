@@ -1,11 +1,12 @@
 #include "ns3/core-module.h"
+#include "ns3/internet-module.h"
 #include "ns3/lr-wpan-module.h"
 #include "ns3/mobility-module.h"
 #include "ns3/network-module.h"
 #include "ns3/propagation-module.h"
 #include "ns3/spectrum-module.h"
-#include "ns3/internet-module.h"
 
+#include <algorithm>
 #include <cmath>
 #include <fstream>
 #include <iostream>
@@ -13,7 +14,6 @@
 #include <map>
 #include <random>
 #include <sstream>
-#include <algorithm>
 #include <vector>
 
 using namespace ns3;
@@ -22,19 +22,36 @@ using namespace ns3::lrwpan;
 NodeContainer nodes;
 NodeContainer coordinators;
 
-// 電波伝搬モデルの環境定数
+// 電波伝搬モデルの環境定数（先行研究と揃えて n = 3.0）
 static const double ENV_TX_POWER = 0.0;
-static const double ENV_REF_LOSS = 40.0;   
-static const double ENV_EXPONENT = 2.0;
+static const double ENV_REF_LOSS = 40.0;
+static const double ENV_EXPONENT = 3.0;
 
-// トンネル坑道内の対数正規シャドウイング（RSSI揺らぎ）の標準偏差 σ [dB]
+// 親機座標（1セル基礎検証：50m×50m三角形）
+static const Vector COORD_POS[3] = {
+    Vector(0.0, 0.0, 0.0),
+    Vector(50.0, 0.0, 0.0),
+    Vector(25.0, 50.0, 0.0)
+};
+
+// シャドウイング設定（--useUniformNoise=true で先行研究の ±2dB 一様乱数も検証可能）
 static double g_shadowingStdDb = 2.75;
+static bool g_useUniformNoise = false;
+static double g_uniformNoiseBoundDb = 2.0;
 static Ptr<NormalRandomVariable> g_rssiNoiseGenerator;
+static Ptr<UniformRandomVariable> g_uniformNoiseGenerator;
+
+// SOMハイパーパラメータおよび改良機能のON/OFFスイッチ
+static int g_somIterations = 20;
+static double g_somLearningRate = 0.4;
+static double g_somNeighborRange = 12.0; // ガウシアン重みの基準幅 σ_g [m]（旧SOM時は近傍半径）
+static bool g_enableBiasCorrection = true;
+static bool g_enableDomainClamp = true;
+static bool g_enableWeightedSom = true;
 
 // ==========================================
 // 【カプセル化】各ノードのローカルメモリ
 // ==========================================
-// グローバル変数 g_nodeRssiShort を廃止し、ノードごとの独立したメモリ空間を作成
 struct NodeLocalState : public SimpleRefCount<NodeLocalState>
 {
     std::map<Mac16Address, int8_t> rssiTable;
@@ -42,12 +59,14 @@ struct NodeLocalState : public SimpleRefCount<NodeLocalState>
 
 // シミュレーション評価用のグローバル変数
 static std::string g_csvFileName;
+static bool g_enablePcap = true;
 static uint32_t g_associatedNodes = 0;
 static double g_lastAssociationTime = 0.0;
 static uint32_t g_totalTxPackets = 0;
 
 static uint32_t g_positionSamples = 0;
 static double g_totalRawPositionError = 0.0;
+static double g_totalClampedPositionError = 0.0;
 static double g_totalSomPositionError = 0.0;
 
 static double g_firstAssocScheduleTime = -1.0;
@@ -57,82 +76,90 @@ static std::map<uint32_t, uint32_t> g_nodeRetryCounts;
 static const uint32_t MAX_APP_RETRIES = 5;
 
 static bool g_somExecuted[3] = {false, false, false};
-
-// 重複アソシエーションを防ぐための接続完了フラグ
 static std::map<uint32_t, bool> g_nodeIsAssociated;
-
-// 各コーディネーターが発行するショートアドレスの現在値（DHCPプール）
 static std::map<int, uint16_t> g_coorNextShortAddress;
-
 
 // ==========================================
 // パケット定義・キャッシュ構造体
 // ==========================================
 
-struct AnchorInfoMessage 
+struct AnchorInfoMessage
 {
-    uint8_t msgType; 
+    uint8_t msgType;
     int anchorId;
     double x;
     double y;
     uint8_t macAddr[2];
 };
 
-struct NodeReportMessage 
+// 親機側でバイアス補正・距離重み付けを行うため、各アンカーまでの推定距離 d[3] を含める
+struct NodeReportMessage
 {
-    uint8_t msgType; 
+    uint8_t msgType;
     uint32_t nodeId;
     double x;
     double y;
+    double distToAnchor[3];
     int targetAnchorIndex;
 };
 
-struct ScheduleCommandMessage 
+struct ScheduleCommandMessage
 {
-    uint8_t msgType; 
+    uint8_t msgType;
     uint32_t targetNodeId;
-    double delayMilliseconds; 
+    double delayMilliseconds;
 };
 
-struct NodeCacheInfo 
+struct NodeCacheInfo
 {
     Vector rawPos;
-    Mac16Address shortAddr; 
+    double distToAnchor[3];
+    Mac16Address shortAddr;
+    int anchorId;
 };
 static std::map<int, std::map<uint32_t, NodeCacheInfo>> g_coordinatorCaches;
 
-struct AnchorData 
+struct AnchorData
 {
     int id;
     Vector pos;
 };
 static std::map<uint32_t, std::map<Mac16Address, AnchorData>> g_nodeKnownAnchors;
 
-struct NodeContext 
+struct NodeContext
 {
     Ptr<LrWpanNetDevice> device;
     MlmeAssociateRequestParams assocParams;
     Vector actualPosition;
     Vector rawPos;
     int anchorId;
-    EventId scheduleTimeoutEvent; 
+    EventId scheduleTimeoutEvent;
 };
 static std::map<uint32_t, NodeContext> g_nodeContexts;
 
-
 // ==========================================
-// 補助関数群（計算・カウント）
+// 補助関数群（測距・三辺測量・領域制約・バイアス補正）
 // ==========================================
 
-static double EstimateDistanceFromRssi(int8_t rssi) 
+static double Distance2d(const Vector& a, const Vector& b)
+{
+    double dx = a.x - b.x;
+    double dy = a.y - b.y;
+    return std::sqrt(dx * dx + dy * dy);
+}
+
+static double EstimateDistanceFromRssi(int8_t rssi)
 {
     double rssiAt1m = ENV_TX_POWER - ENV_REF_LOSS;
     double noisyRssi = static_cast<double>(rssi);
 
-    // トンネル坑道特有の対数正規シャドウイング（壁面散乱・人体遮蔽による揺らぎ X_σ）を付加
-    if (g_shadowingStdDb > 0.0 && g_rssiNoiseGenerator != nullptr) 
+    if (g_useUniformNoise && g_uniformNoiseGenerator != nullptr)
     {
-        // NormalRandomVariable::GetValue(平均, 分散 = σ^2)
+        double noiseDb = g_uniformNoiseGenerator->GetValue(-g_uniformNoiseBoundDb, g_uniformNoiseBoundDb);
+        noisyRssi += noiseDb;
+    }
+    else if (g_shadowingStdDb > 0.0 && g_rssiNoiseGenerator != nullptr)
+    {
         double variance = g_shadowingStdDb * g_shadowingStdDb;
         double shadowingNoiseDb = g_rssiNoiseGenerator->GetValue(0.0, variance);
         noisyRssi += shadowingNoiseDb;
@@ -141,107 +168,179 @@ static double EstimateDistanceFromRssi(int8_t rssi)
     return std::pow(10.0, (rssiAt1m - noisyRssi) / (10.0 * ENV_EXPONENT));
 }
 
-static Vector TrilateratePosition(double d1, double d2, double d3) 
+// 対数正規シャドウイングによる距離の過大評価バイアスを割り引く係数
+static double GetBiasCorrectionFactor()
+{
+    if (!g_enableBiasCorrection)
+    {
+        return 1.0;
+    }
+    // 一様乱数 [-B, B] の標準偏差は B / sqrt(3)
+    double sigma = g_useUniformNoise ? (g_uniformNoiseBoundDb / std::sqrt(3.0)) : g_shadowingStdDb;
+    if (sigma <= 0.0)
+    {
+        return 1.0;
+    }
+    double k = (std::log(10.0) / (10.0 * ENV_EXPONENT)) * sigma;
+    return std::exp(-0.5 * k * k);
+}
+
+static Vector TrilateratePosition(double d1, double d2, double d3)
 {
     double x = (d1 * d1 - d2 * d2 + 2500.0) / 100.0;
     double y = (d1 * d1 - d3 * d3 + 3125.0 - 50.0 * x) / 100.0;
     return Vector(x, y, 0.0);
 }
 
-static double Distance2d(const Vector& a, const Vector& b) 
+// 線分 AB 上で点 P に最も近い点を返す
+static Vector ClosestPointOnSegment(const Vector& p, const Vector& a, const Vector& b)
 {
-    double dx = a.x - b.x;
-    double dy = a.y - b.y;
-    return std::sqrt(dx * dx + dy * dy);
+    double abx = b.x - a.x;
+    double aby = b.y - a.y;
+    double abLenSq = abx * abx + aby * aby;
+    if (abLenSq <= 1e-12)
+    {
+        return a;
+    }
+    double t = ((p.x - a.x) * abx + (p.y - a.y) * aby) / abLenSq;
+    t = std::max(0.0, std::min(1.0, t));
+    return Vector(a.x + t * abx, a.y + t * aby, 0.0);
 }
 
-static void MacTxCount(std::string context, Ptr<const Packet> packet) 
+// 【領域制約】点 p が三角形 ABC の外にあれば最近傍の辺上へ射影し、押し戻し距離 outClampDist を返す
+static Vector ClampToTriangle(const Vector& p, const Vector& a, const Vector& b, const Vector& c, double& outClampDist)
+{
+    double v0x = c.x - a.x;
+    double v0y = c.y - a.y;
+    double v1x = b.x - a.x;
+    double v1y = b.y - a.y;
+    double v2x = p.x - a.x;
+    double v2y = p.y - a.y;
+
+    double d00 = v0x * v0x + v0y * v0y;
+    double d01 = v0x * v1x + v0y * v1y;
+    double d02 = v0x * v2x + v0y * v2y;
+    double d11 = v1x * v1x + v1y * v1y;
+    double d12 = v1x * v2x + v1y * v2y;
+
+    double denom = d00 * d11 - d01 * d01;
+    if (std::abs(denom) > 1e-12)
+    {
+        double u = (d11 * d02 - d01 * d12) / denom;
+        double v = (d00 * d12 - d01 * d02) / denom;
+        if (u >= 0.0 && v >= 0.0 && (u + v) <= 1.0)
+        {
+            outClampDist = 0.0;
+            return p;
+        }
+    }
+
+    Vector q1 = ClosestPointOnSegment(p, a, b);
+    Vector q2 = ClosestPointOnSegment(p, b, c);
+    Vector q3 = ClosestPointOnSegment(p, c, a);
+
+    double dist1 = Distance2d(p, q1);
+    double dist2 = Distance2d(p, q2);
+    double dist3 = Distance2d(p, q3);
+
+    Vector best = q1;
+    double bestDist = dist1;
+    if (dist2 < bestDist)
+    {
+        best = q2;
+        bestDist = dist2;
+    }
+    if (dist3 < bestDist)
+    {
+        best = q3;
+        bestDist = dist3;
+    }
+
+    outClampDist = bestDist;
+    return best;
+}
+
+static void MacTxCount(std::string context, Ptr<const Packet> packet)
 {
     g_totalTxPackets++;
 }
 
 // 物理層フック：MAC層へ渡る前に生RSSI(dBm)を横取りして記録する
-static void RecordPdDataIndication(Ptr<NodeLocalState> state, uint32_t nodeId, Ptr<LrWpanMac> mac, uint32_t psduLength, Ptr<Packet> p, uint8_t lqi, int8_t rssi) 
+static void RecordPdDataIndication(Ptr<NodeLocalState> state, uint32_t nodeId, Ptr<LrWpanMac> mac, uint32_t psduLength, Ptr<Packet> p, uint8_t lqi, int8_t rssi)
 {
-    LrWpanMacHeader hdr; 
+    LrWpanMacHeader hdr;
     Ptr<Packet> packetCopy = p->Copy();
 
-    if (packetCopy->PeekHeader(hdr)) 
+    if (packetCopy->PeekHeader(hdr))
     {
-        if (hdr.GetType() == LrWpanMacHeader::LRWPAN_MAC_BEACON && hdr.GetSrcAddrMode() == LrWpanMacHeader::SHORTADDR) 
+        if (hdr.GetType() == LrWpanMacHeader::LRWPAN_MAC_BEACON &&
+            hdr.GetSrcAddrMode() == LrWpanMacHeader::SHORTADDR)
         {
-            // グローバルではなく、個別のメモリ空間にRSSIを保存する
             state->rssiTable[hdr.GetShortSrcAddr()] = rssi;
         }
     }
     mac->PdDataIndication(psduLength, p, lqi, rssi);
 }
 
-
 // ==========================================
 // リカバリ・再送制御ロジック
 // ==========================================
 
-//再送時にRSSIのクリアを行うため、state を受け取る
-static void RetryConnection(Ptr<NodeLocalState> state, Ptr<LrWpanNetDevice> device) 
+static void RetryConnection(Ptr<NodeLocalState> state, Ptr<LrWpanNetDevice> device)
 {
     uint32_t nodeId = device->GetNode()->GetId();
-    
-    // すでに接続成功済みの場合は再送しない
+
     if (g_nodeIsAssociated[nodeId])
     {
         return;
     }
 
-    if (g_nodeRetryCounts[nodeId] < MAX_APP_RETRIES) 
+    if (g_nodeRetryCounts[nodeId] < MAX_APP_RETRIES)
     {
         g_nodeRetryCounts[nodeId]++;
         Ptr<UniformRandomVariable> uv = CreateObject<UniformRandomVariable>();
-        double backoff = uv->GetValue(1.0, 5.0); 
+        double backoff = uv->GetValue(1.0, 5.0);
 
-        std::cout << Simulator::Now().GetSeconds() << "s [Node " << nodeId 
-                  << "] App-Layer Retry (Attempt " << g_nodeRetryCounts[nodeId] 
+        std::cout << Simulator::Now().GetSeconds() << "s [Node " << nodeId
+                  << "] App-Layer Retry (Attempt " << g_nodeRetryCounts[nodeId]
                   << "/" << MAX_APP_RETRIES << ") after " << backoff << "s...\n";
 
-        // メモ帳のRSSI履歴を初期化
         state->rssiTable.clear();
 
         MlmeScanRequestParams scanParams;
-        scanParams.m_chPage = 0; 
-        scanParams.m_scanChannels = 0x0800; 
-        scanParams.m_scanDuration = 3; 
+        scanParams.m_chPage = 0;
+        scanParams.m_scanChannels = 0x0800;
+        scanParams.m_scanDuration = 3;
         scanParams.m_scanType = MLMESCAN_ACTIVE;
 
         Simulator::ScheduleWithContext(nodeId, Seconds(backoff), &LrWpanMac::MlmeScanRequest, device->GetMac(), scanParams);
-    } 
-    else 
+    }
+    else
     {
         std::cout << Simulator::Now().GetSeconds() << "s [Node " << nodeId << "] Max retries reached. Giving up.\n";
     }
 }
 
-//RetryConnection に state を渡すため、ここでも受け取る
-static void ScheduleCommandTimeout(Ptr<NodeLocalState> state, Ptr<LrWpanNetDevice> device) 
+static void ScheduleCommandTimeout(Ptr<NodeLocalState> state, Ptr<LrWpanNetDevice> device)
 {
     uint32_t nodeId = device->GetNode()->GetId();
-    
-    if (g_nodeIsAssociated[nodeId]) 
+
+    if (g_nodeIsAssociated[nodeId])
     {
         return;
     }
 
-    std::cout << Simulator::Now().GetSeconds() << "s [Node " << nodeId 
+    std::cout << Simulator::Now().GetSeconds() << "s [Node " << nodeId
               << "] Schedule Command Timeout! Request/Command packet lost. Retrying...\n";
 
     RetryConnection(state, device);
 }
 
-
 // ==========================================
 // 【Step 1】アンカーからノードへの座標共有
 // ==========================================
 
-static void BroadcastAnchorInfo(Ptr<LrWpanNetDevice> coorDevice, int anchorId, Vector pos) 
+static void BroadcastAnchorInfo(Ptr<LrWpanNetDevice> coorDevice, int anchorId, Vector pos)
 {
     AnchorInfoMessage msg;
     msg.msgType = 0;
@@ -253,106 +352,106 @@ static void BroadcastAnchorInfo(Ptr<LrWpanNetDevice> coorDevice, int anchorId, V
     mac.CopyTo(buffer);
     msg.macAddr[0] = buffer[0];
     msg.macAddr[1] = buffer[1];
-    
+
     Ptr<Packet> p = Create<Packet>(reinterpret_cast<const uint8_t*>(&msg), sizeof(AnchorInfoMessage));
-    
+
     McpsDataRequestParams dataParams;
     dataParams.m_dstAddrMode = SHORT_ADDR;
-    dataParams.m_dstPanId = 0xFFFF; 
+    dataParams.m_dstPanId = 0xFFFF;
     dataParams.m_dstAddr = Mac16Address("ff:ff");
     dataParams.m_srcAddrMode = SHORT_ADDR;
     dataParams.m_txOptions = 0;
-    
+
     coorDevice->GetMac()->McpsDataRequest(dataParams, p);
 }
-
 
 // ==========================================
 // 【パケット受信処理】ノード側・アンカー側
 // ==========================================
 
-// ノード側：アンカー情報の学習(Step 1) と、下りスケジュール指示(Step 4)の受信
-static void NodeDataIndication(uint32_t nodeId, Ptr<LrWpanNetDevice> device, McpsDataIndicationParams params, Ptr<Packet> p) 
+static void NodeDataIndication(uint32_t nodeId, Ptr<LrWpanNetDevice> device, McpsDataIndicationParams params, Ptr<Packet> p)
 {
-    if (g_nodeIsAssociated[nodeId]) 
+    if (g_nodeIsAssociated[nodeId])
     {
         return;
     }
 
     uint8_t msgType;
     p->CopyData(&msgType, 1);
-    
-    if (msgType == 0 && p->GetSize() >= sizeof(AnchorInfoMessage)) 
+
+    if (msgType == 0 && p->GetSize() >= sizeof(AnchorInfoMessage))
     {
         AnchorInfoMessage msg;
         p->CopyData(reinterpret_cast<uint8_t*>(&msg), sizeof(AnchorInfoMessage));
-        Mac16Address mac; 
+        Mac16Address mac;
         mac.CopyFrom(msg.macAddr);
-        g_nodeKnownAnchors[nodeId][mac] = {msg.anchorId, Vector(msg.x, msg.y, 0)};
-        
-    } 
-    else if (msgType == 2 && p->GetSize() >= sizeof(ScheduleCommandMessage)) 
+        g_nodeKnownAnchors[nodeId][mac] = {msg.anchorId, Vector(msg.x, msg.y, 0.0)};
+    }
+    else if (msgType == 2 && p->GetSize() >= sizeof(ScheduleCommandMessage))
     {
         ScheduleCommandMessage msg;
         p->CopyData(reinterpret_cast<uint8_t*>(&msg), sizeof(ScheduleCommandMessage));
-        
-        if (msg.targetNodeId == nodeId) 
+
+        if (msg.targetNodeId == nodeId)
         {
-            if (g_nodeContexts.find(nodeId) != g_nodeContexts.end()) 
+            if (g_nodeContexts.find(nodeId) != g_nodeContexts.end())
             {
                 auto& ctx = g_nodeContexts[nodeId];
-                
                 Simulator::Cancel(ctx.scheduleTimeoutEvent);
 
-                if (g_firstAssocScheduleTime < 0.0) 
+                if (g_firstAssocScheduleTime < 0.0)
                 {
                     g_firstAssocScheduleTime = Simulator::Now().GetSeconds() + (msg.delayMilliseconds / 1000.0);
                 }
 
-                std::cout << Simulator::Now().GetSeconds() << "s [Node " << nodeId 
+                std::cout << Simulator::Now().GetSeconds() << "s [Node " << nodeId
                           << "] Received Schedule Command. Wait " << msg.delayMilliseconds << "ms relative time.\n";
 
-                Simulator::Schedule(MilliSeconds(msg.delayMilliseconds), 
-                                     &LrWpanMac::MlmeAssociateRequest, ctx.device->GetMac(), ctx.assocParams);
+                Simulator::Schedule(MilliSeconds(msg.delayMilliseconds),
+                                    &LrWpanMac::MlmeAssociateRequest, ctx.device->GetMac(), ctx.assocParams);
             }
         }
     }
 }
 
-// アンカー側：ノードからのRaw座標報告(Step 3)の受信
-static void CoordinatorDataIndication(int anchorId, Ptr<LrWpanNetDevice> coorDevice, McpsDataIndicationParams params, Ptr<Packet> p) 
+static void CoordinatorDataIndication(int anchorId, Ptr<LrWpanNetDevice> coorDevice, McpsDataIndicationParams params, Ptr<Packet> p)
 {
     uint8_t msgType;
     p->CopyData(&msgType, 1);
-    
-    if (msgType == 1 && p->GetSize() >= sizeof(NodeReportMessage)) 
+
+    if (msgType == 1 && p->GetSize() >= sizeof(NodeReportMessage))
     {
         NodeReportMessage msg;
         p->CopyData(reinterpret_cast<uint8_t*>(&msg), sizeof(NodeReportMessage));
-        
-        g_coordinatorCaches[anchorId][msg.nodeId] = { Vector(msg.x, msg.y, 0.0), params.m_srcAddr };
-        
-        std::cout << Simulator::Now().GetSeconds() << "s [Coordinator " << anchorId 
+
+        NodeCacheInfo info;
+        info.rawPos = Vector(msg.x, msg.y, 0.0);
+        for (int k = 0; k < 3; ++k)
+        {
+            info.distToAnchor[k] = msg.distToAnchor[k];
+        }
+        info.shortAddr = params.m_srcAddr;
+        info.anchorId = anchorId;
+
+        g_coordinatorCaches[anchorId][msg.nodeId] = info;
+
+        std::cout << Simulator::Now().GetSeconds() << "s [Coordinator " << anchorId
                   << "] Received Raw Position from Node " << msg.nodeId << "\n";
 
-        // 遅れて再送されてきた座標データに対する、個別の即時スケジュール指示返信
-        if (g_somExecuted[anchorId]) 
+        // 遅れて再送されてきた座標データに対する個別の即時スケジュール指示返信
+        if (g_somExecuted[anchorId])
         {
-            Vector anchorPos(0,0,0);
-            if (anchorId == 0) 
+            double biasFactor = GetBiasCorrectionFactor();
+            Vector pos = TrilateratePosition(msg.distToAnchor[0] * biasFactor,
+                                             msg.distToAnchor[1] * biasFactor,
+                                             msg.distToAnchor[2] * biasFactor);
+            if (g_enableDomainClamp)
             {
-                anchorPos = Vector(0, 0, 0);
-            }
-            else if (anchorId == 1) 
-            {
-                anchorPos = Vector(50, 0, 0);
-            }
-            else if (anchorId == 2) 
-            {
-                anchorPos = Vector(25, 50, 0);
+                double dummyDist = 0.0;
+                pos = ClampToTriangle(pos, COORD_POS[0], COORD_POS[1], COORD_POS[2], dummyDist);
             }
 
-            double distance = Distance2d(Vector(msg.x, msg.y, 0.0), anchorPos);
+            double distance = Distance2d(pos, COORD_POS[anchorId]);
             double delayMs = (0.1 * distance) * 1000.0;
 
             ScheduleCommandMessage cmd;
@@ -363,38 +462,51 @@ static void CoordinatorDataIndication(int anchorId, Ptr<LrWpanNetDevice> coorDev
             Ptr<Packet> replyP = Create<Packet>(reinterpret_cast<const uint8_t*>(&cmd), sizeof(ScheduleCommandMessage));
             McpsDataRequestParams dataParams;
             dataParams.m_dstAddrMode = SHORT_ADDR;
-            dataParams.m_dstPanId = 0xFFFF; 
+            dataParams.m_dstPanId = 0xFFFF;
             dataParams.m_dstAddr = params.m_srcAddr;
             dataParams.m_srcAddrMode = SHORT_ADDR;
             dataParams.m_txOptions = 0;
 
             coorDevice->GetMac()->McpsDataRequest(dataParams, replyP);
-            std::cout << "Coordinator " << anchorId << " -> [RETRY] Dispatching Schedule to Node " 
+            std::cout << "Coordinator " << anchorId << " -> [RETRY] Dispatching Schedule to Node "
                       << msg.nodeId << " (Wait: " << delayMs << "ms)\n";
         }
     }
 }
 
-
 // ==========================================
-// 【Step 2 & 3】ネットワーク探索と初期測位報告
+// 【Step 2 & 3】ネットワーク探索と初期測位報告（二重乱数バグ修正済み）
 // ==========================================
 
-// 自分のメモ帳(NodeLocalState)を受け取って計算に使う
-static void ScanConfirm(Ptr<NodeLocalState> state, Ptr<LrWpanNetDevice> device, MlmeScanConfirmParams params) 
+static void ScanConfirm(Ptr<NodeLocalState> state, Ptr<LrWpanNetDevice> device, MlmeScanConfirmParams params)
 {
     uint32_t nodeId = device->GetNode()->GetId();
-    
-    if (g_nodeIsAssociated[nodeId]) 
+
+    if (g_nodeIsAssociated[nodeId])
     {
         return;
     }
 
-    if (params.m_status != MacStatus::SUCCESS || params.m_panDescList.empty()) 
+    if (params.m_status != MacStatus::SUCCESS || params.m_panDescList.empty())
     {
         std::cout << Simulator::Now().GetSeconds() << "s Node " << nodeId << " MLME-scan.confirm: FAILED (No Beacons)\n";
         RetryConnection(state, device);
         return;
+    }
+
+    // 【修正】各アンカーの推定距離を1回だけ算出し、最寄り親機選択と三辺測量の両方で使い回す
+    std::map<Mac16Address, double> macToDist;
+    std::map<int, double> anchorDistances;
+    for (auto const& [mac, rssi] : state->rssiTable)
+    {
+        double estDist = EstimateDistanceFromRssi(rssi);
+        macToDist[mac] = estDist;
+
+        auto knownIt = g_nodeKnownAnchors[nodeId].find(mac);
+        if (knownIt != g_nodeKnownAnchors[nodeId].end())
+        {
+            anchorDistances[knownIt->second.id] = estDist;
+        }
     }
 
     double minDistance = std::numeric_limits<double>::infinity();
@@ -403,57 +515,46 @@ static void ScanConfirm(Ptr<NodeLocalState> state, Ptr<LrWpanNetDevice> device, 
     for (uint32_t i = 0; i < params.m_panDescList.size(); i++)
     {
         SuperframeField superframe(params.m_panDescList[i].m_superframeSpec);
-        if (!superframe.IsAssocPermit()) 
+        if (!superframe.IsAssocPermit())
         {
             continue;
         }
-        if (params.m_panDescList[i].m_coorAddrMode == SHORT_ADDR) 
+        if (params.m_panDescList[i].m_coorAddrMode == SHORT_ADDR)
         {
-            auto it = state->rssiTable.find(params.m_panDescList[i].m_coorShortAddr);
-            if (it != state->rssiTable.end()) 
+            auto it = macToDist.find(params.m_panDescList[i].m_coorShortAddr);
+            if (it != macToDist.end())
             {
-                double estimatedDistance = EstimateDistanceFromRssi(it->second);
-                if (estimatedDistance < minDistance) 
+                if (it->second < minDistance)
                 {
-                    minDistance = estimatedDistance;
-                    panDescIndex = i;
+                    minDistance = it->second;
+                    panDescIndex = static_cast<int>(i);
                 }
             }
         }
     }
 
-    if (panDescIndex < 0) 
+    if (panDescIndex < 0)
     {
         RetryConnection(state, device);
         return;
     }
 
-    std::map<int, double> anchorDistances;
-    for (auto const& [mac, rssi] : state->rssiTable) 
-    {
-        if (g_nodeKnownAnchors[nodeId].find(mac) != g_nodeKnownAnchors[nodeId].end()) 
-        {
-            int aId = g_nodeKnownAnchors[nodeId][mac].id;
-            anchorDistances[aId] = EstimateDistanceFromRssi(rssi);
-        }
-    }
-
-    if (anchorDistances.count(0) && anchorDistances.count(1) && anchorDistances.count(2)) 
+    if (anchorDistances.count(0) && anchorDistances.count(1) && anchorDistances.count(2))
     {
         double d1 = anchorDistances[0];
         double d2 = anchorDistances[1];
         double d3 = anchorDistances[2];
-        
+
         Mac16Address targetMac = params.m_panDescList[panDescIndex].m_coorShortAddr;
         int anchorId = -1;
-        if (g_nodeKnownAnchors[nodeId].find(targetMac) != g_nodeKnownAnchors[nodeId].end()) 
+        if (g_nodeKnownAnchors[nodeId].find(targetMac) != g_nodeKnownAnchors[nodeId].end())
         {
             anchorId = g_nodeKnownAnchors[nodeId][targetMac].id;
         }
 
-        if (anchorId == -1) 
+        if (anchorId == -1)
         {
-            RetryConnection(state, device); 
+            RetryConnection(state, device);
             return;
         }
 
@@ -463,15 +564,15 @@ static void ScanConfirm(Ptr<NodeLocalState> state, Ptr<LrWpanNetDevice> device, 
         assocParams.m_coordPanId = params.m_panDescList[panDescIndex].m_coorPanId;
         assocParams.m_coordAddrMode = AddressMode::SHORT_ADDR;
         assocParams.m_coordShortAddr = targetMac;
-        CapabilityField capability; 
+        CapabilityField capability;
         capability.SetShortAddrAllocOn(true);
         assocParams.m_capabilityInfo = capability.GetCapability();
 
+        // 補正前の生座標（比較評価用）
         Vector rawPos = TrilateratePosition(d1, d2, d3);
         Ptr<ConstantPositionMobilityModel> actualMobility = device->GetNode()->GetObject<ConstantPositionMobilityModel>();
-        Vector actualPosition = actualMobility ? actualMobility->GetPosition() : Vector(0,0,0);
+        Vector actualPosition = actualMobility ? actualMobility->GetPosition() : Vector(0.0, 0.0, 0.0);
 
-        // タイムアウトスケジュールの引数にも state を引き継ぐ
         EventId timeoutEvent = Simulator::Schedule(Seconds(6.0), &ScheduleCommandTimeout, state, device);
         g_nodeContexts[nodeId] = {device, assocParams, actualPosition, rawPos, anchorId, timeoutEvent};
 
@@ -480,7 +581,11 @@ static void ScanConfirm(Ptr<NodeLocalState> state, Ptr<LrWpanNetDevice> device, 
         msg.nodeId = nodeId;
         msg.x = rawPos.x;
         msg.y = rawPos.y;
+        msg.distToAnchor[0] = d1;
+        msg.distToAnchor[1] = d2;
+        msg.distToAnchor[2] = d3;
         msg.targetAnchorIndex = anchorId;
+
         Ptr<Packet> p = Create<Packet>(reinterpret_cast<const uint8_t*>(&msg), sizeof(NodeReportMessage));
 
         McpsDataRequestParams dataParams;
@@ -491,128 +596,231 @@ static void ScanConfirm(Ptr<NodeLocalState> state, Ptr<LrWpanNetDevice> device, 
         dataParams.m_txOptions = 0;
 
         device->GetMac()->McpsDataRequest(dataParams, p);
-
-    } 
-    else 
+    }
+    else
     {
         RetryConnection(state, device);
     }
 }
 
-
 // ==========================================
-// 【Step 4】アンカーによるSOM補正とスケジュール指示
+// 【Step 4】全端末一括：バイアス補正 ＋ 領域制約 ＋ 重み付きSOM
 // ==========================================
 
-static void CoordinatorExecuteSomAndSchedule(int anchorId, Ptr<LrWpanNetDevice> coorDevice) 
+static void ExecuteGlobalSomAndSchedule()
 {
-    g_somExecuted[anchorId] = true; 
+    for (int a = 0; a < 3; ++a)
+    {
+        g_somExecuted[a] = true;
+    }
 
-    auto& cache = g_coordinatorCaches[anchorId];
-    if (cache.empty()) 
+    struct NodeItem
+    {
+        uint32_t id;
+        int anchorId;
+        Mac16Address shortAddr;
+        Vector raw;           // 補正前の生三辺測量座標
+        Vector clamped;       // バイアス補正＋領域制約後の初期座標
+        Vector som;           // SOM更新中の座標
+        double corrDist[3];   // バイアス補正後のアンカー推定距離
+        double clampDist;     // 領域外から押し戻された距離（>0 なら外れ値候補）
+    };
+
+    double biasFactor = GetBiasCorrectionFactor();
+    std::vector<NodeItem> items;
+
+    // 全親機のキャッシュを統合（重複nodeIdがある場合は最新キャッシュで上書き）
+    std::map<uint32_t, NodeCacheInfo> mergedCache;
+    for (int a = 0; a < 3; ++a)
+    {
+        for (auto const& [nodeId, info] : g_coordinatorCaches[a])
+        {
+            mergedCache[nodeId] = info;
+        }
+    }
+
+    if (mergedCache.empty())
     {
         return;
     }
 
-    std::cout << "\n=== [Coordinator " << anchorId << "] Starting local SOM with " << cache.size() << " nodes ===" << std::endl;
+    for (auto const& [nodeId, info] : mergedCache)
+    {
+        NodeItem item;
+        item.id = nodeId;
+        item.anchorId = info.anchorId;
+        item.shortAddr = info.shortAddr;
+        item.raw = info.rawPos;
 
-    struct NodeItem 
-    {
-        uint32_t id;
-        Vector raw;
-        Vector som;
-        Mac16Address shortAddr;
-    };
-    std::vector<NodeItem> items;
-    for (auto const& [nodeId, info] : cache) 
-    {
-        items.push_back({nodeId, info.rawPos, info.rawPos, info.shortAddr});
+        // 1. 距離バイアス補正を適用して再三辺測量
+        for (int k = 0; k < 3; ++k)
+        {
+            item.corrDist[k] = info.distToAnchor[k] * biasFactor;
+        }
+        Vector initPos = TrilateratePosition(item.corrDist[0], item.corrDist[1], item.corrDist[2]);
+
+        // 2. 領域制約（三角形エリア外への飛び出しを辺上へ射影）
+        item.clampDist = 0.0;
+        if (g_enableDomainClamp)
+        {
+            initPos = ClampToTriangle(initPos, COORD_POS[0], COORD_POS[1], COORD_POS[2], item.clampDist);
+        }
+
+        item.clamped = initPos;
+        item.som = initPos;
+        items.push_back(item);
     }
 
-    int max_iterations = 20;
-    double initial_alpha = 0.4; 
-    double neighbor_range = 10.0;
-    int num_items = items.size();
+    std::cout << "\n=== [Global Main Coordinator] Starting SOM with " << items.size()
+              << " nodes (Bias=" << g_enableBiasCorrection
+              << ", Clamp=" << g_enableDomainClamp
+              << ", WeightedSOM=" << g_enableWeightedSom << ") ===" << std::endl;
 
-    if (num_items > 1) 
+    int maxIter = g_somIterations;
+    double initAlpha = g_somLearningRate;
+    double sigmaG = g_somNeighborRange;
+    int numItems = static_cast<int>(items.size());
+
+    if (numItems > 1)
     {
-        for (int iter = 1; iter <= max_iterations; ++iter) 
+        for (int iter = 1; iter <= maxIter; ++iter)
         {
-            double alpha = initial_alpha * (1.0 - static_cast<double>(iter - 1) / max_iterations);
-            std::vector<Vector> next_coords(num_items);
+            double alpha = initAlpha * (1.0 - static_cast<double>(iter - 1) / maxIter);
+            std::vector<Vector> nextCoords(numItems);
 
-            for (int i = 0; i < num_items; ++i) 
+            for (int i = 0; i < numItems; ++i)
             {
-                double sum_x = items[i].som.x;
-                double sum_y = items[i].som.y;
-                int neighbor_count = 1; 
-
-                for (int j = 0; j < num_items; ++j) 
+                if (g_enableWeightedSom)
                 {
-                    if (i == j) 
-                    {
-                        continue;
-                    }
-                    double dist = Distance2d(items[i].som, items[j].som);
+                    // (A) アンカー距離に応じた重み付き引き戻し（近い親機ほど測距誤差が小さいため高重み）
+                    double gradX = 0.0;
+                    double gradY = 0.0;
+                    double wAnchorSum = 0.0;
 
-                    if (dist < neighbor_range) 
+                    for (int k = 0; k < 3; ++k)
                     {
-                        sum_x += items[j].som.x;
-                        sum_y += items[j].som.y;
-                        neighbor_count++;
+                        double dx = items[i].som.x - COORD_POS[k].x;
+                        double dy = items[i].som.y - COORD_POS[k].y;
+                        double curDist = std::sqrt(dx * dx + dy * dy) + 1e-6;
+
+                        double targetX = COORD_POS[k].x + (dx / curDist) * items[i].corrDist[k];
+                        double targetY = COORD_POS[k].y + (dy / curDist) * items[i].corrDist[k];
+
+                        double wk = 1.0 / (items[i].corrDist[k] * items[i].corrDist[k] + 25.0);
+                        gradX += wk * (targetX - items[i].som.x);
+                        gradY += wk * (targetY - items[i].som.y);
+                        wAnchorSum += wk;
                     }
+                    double anchorStepX = gradX / wAnchorSum;
+                    double anchorStepY = gradY / wAnchorSum;
+
+                    // (B) 近傍距離のガウシアン重み ＋ 領域外だった外れ値候補の重み低減
+                    double sumWX = 0.0;
+                    double sumWY = 0.0;
+                    double sumW = 0.0;
+                    double twoSigmaSq = 2.0 * sigmaG * sigmaG;
+
+                    for (int j = 0; j < numItems; ++j)
+                    {
+                        if (i == j)
+                        {
+                            continue;
+                        }
+                        double d = Distance2d(items[i].som, items[j].som);
+                        double wDist = std::exp(-(d * d) / twoSigmaSq);
+                        double wRel = (items[j].clampDist > 0.0) ? 0.2 : 1.0;
+                        double w = wDist * wRel;
+
+                        sumWX += w * items[j].som.x;
+                        sumWY += w * items[j].som.y;
+                        sumW += w;
+                    }
+
+                    double somStepX = 0.0;
+                    double somStepY = 0.0;
+                    if (sumW > 1e-9)
+                    {
+                        double cenX = sumWX / sumW;
+                        double cenY = sumWY / sumW;
+                        // 外れ値候補は周囲の正常端末へ強めに寄せ、内部端末は過度な収縮を防ぐ
+                        double somGain = (items[i].clampDist > 0.0) ? 0.20 : 0.05;
+                        somStepX = somGain * (cenX - items[i].som.x);
+                        somStepY = somGain * (cenY - items[i].som.y);
+                    }
+
+                    Vector cand(items[i].som.x + alpha * (anchorStepX + somStepX),
+                                items[i].som.y + alpha * (anchorStepY + somStepY),
+                                0.0);
+
+                    if (g_enableDomainClamp)
+                    {
+                        double dummy = 0.0;
+                        cand = ClampToTriangle(cand, COORD_POS[0], COORD_POS[1], COORD_POS[2], dummy);
+                    }
+                    nextCoords[i] = cand;
                 }
-
-                if (neighbor_count > 1) 
-                { 
-                    double centroid_x = sum_x / neighbor_count;
-                    double centroid_y = sum_y / neighbor_count;
-                    double pull_to_raw_x = items[i].raw.x - items[i].som.x;
-                    double pull_to_raw_y = items[i].raw.y - items[i].som.y;
-
-                    next_coords[i].x = items[i].som.x + alpha * (centroid_x - items[i].som.x) + (alpha * 0.5) * pull_to_raw_x;
-                    next_coords[i].y = items[i].som.y + alpha * (centroid_y - items[i].som.y) + (alpha * 0.5) * pull_to_raw_y;
-                    next_coords[i].z = 0.0;
-                } 
-                else 
+                else
                 {
-                    next_coords[i] = items[i].som;
+                    // 比較用：従来の均等平均SOM
+                    double sumX = items[i].som.x;
+                    double sumY = items[i].som.y;
+                    int neighborCount = 1;
+
+                    for (int j = 0; j < numItems; ++j)
+                    {
+                        if (i == j)
+                        {
+                            continue;
+                        }
+                        if (Distance2d(items[i].som, items[j].som) < sigmaG)
+                        {
+                            sumX += items[j].som.x;
+                            sumY += items[j].som.y;
+                            neighborCount++;
+                        }
+                    }
+
+                    if (neighborCount > 1)
+                    {
+                        double cenX = sumX / neighborCount;
+                        double cenY = sumY / neighborCount;
+                        double pullX = items[i].clamped.x - items[i].som.x;
+                        double pullY = items[i].clamped.y - items[i].som.y;
+
+                        nextCoords[i] = Vector(
+                            items[i].som.x + alpha * (cenX - items[i].som.x) + (alpha * 0.5) * pullX,
+                            items[i].som.y + alpha * (cenY - items[i].som.y) + (alpha * 0.5) * pullY,
+                            0.0);
+                    }
+                    else
+                    {
+                        nextCoords[i] = items[i].som;
+                    }
                 }
             }
 
-            for (int i = 0; i < num_items; ++i) 
+            for (int i = 0; i < numItems; ++i)
             {
-                items[i].som = next_coords[i];
+                items[i].som = nextCoords[i];
             }
         }
     }
 
-    Vector anchorPos(0,0,0);
-    if (anchorId == 0) 
-    {
-        anchorPos = Vector(0, 0, 0);
-    }
-    else if (anchorId == 1) 
-    {
-        anchorPos = Vector(50, 0, 0);
-    }
-    else if (anchorId == 2) 
-    {
-        anchorPos = Vector(25, 50, 0);
-    }
-
-    for (auto const& item : items) 
+    // 確定した補正座標を用いて、各担当親機からスケジュール指示を送信
+    std::ofstream csvFile(g_csvFileName, std::ios::app);
+    for (auto const& item : items)
     {
         uint32_t nodeId = item.id;
-        if (g_nodeContexts.find(nodeId) == g_nodeContexts.end()) 
+        if (g_nodeContexts.find(nodeId) == g_nodeContexts.end())
         {
             continue;
         }
 
         auto& ctx = g_nodeContexts[nodeId];
-        Vector somCoord = item.som;
-        
-        double somDistance = Distance2d(somCoord, anchorPos);
+        int aId = item.anchorId;
+        Ptr<LrWpanNetDevice> coorDevice = DynamicCast<LrWpanNetDevice>(coordinators.Get(aId)->GetDevice(0));
+
+        double somDistance = Distance2d(item.som, COORD_POS[aId]);
         double delayMs = (0.1 * somDistance) * 1000.0;
 
         ScheduleCommandMessage cmd;
@@ -621,181 +829,202 @@ static void CoordinatorExecuteSomAndSchedule(int anchorId, Ptr<LrWpanNetDevice> 
         cmd.delayMilliseconds = delayMs;
 
         Ptr<Packet> p = Create<Packet>(reinterpret_cast<const uint8_t*>(&cmd), sizeof(ScheduleCommandMessage));
-        
+
         McpsDataRequestParams dataParams;
         dataParams.m_dstAddrMode = SHORT_ADDR;
-        dataParams.m_dstPanId = 0xFFFF; 
+        dataParams.m_dstPanId = 0xFFFF;
         dataParams.m_dstAddr = item.shortAddr;
         dataParams.m_srcAddrMode = SHORT_ADDR;
         dataParams.m_txOptions = 0;
 
         coorDevice->GetMac()->McpsDataRequest(dataParams, p);
-        
-        std::cout << "Coordinator " << anchorId << " -> Dispatching Schedule to Node " << nodeId 
-                  << " (Wait: " << delayMs << "ms)\n";
 
         double rawError = Distance2d(ctx.rawPos, ctx.actualPosition);
-        double somError = Distance2d(somCoord, ctx.actualPosition);
+        double clampedError = Distance2d(item.clamped, ctx.actualPosition);
+        double somError = Distance2d(item.som, ctx.actualPosition);
+
         g_positionSamples++;
         g_totalRawPositionError += rawError;
+        g_totalClampedPositionError += clampedError;
         g_totalSomPositionError += somError;
 
-        std::ofstream csvFile(g_csvFileName, std::ios::app);
-        csvFile << nodeId << "," << ctx.actualPosition.x << "," << ctx.actualPosition.y << "," 
-                << ctx.rawPos.x << "," << ctx.rawPos.y << "," << somCoord.x << "," << somCoord.y << "," 
-                << (anchorId + 1) << "\n";
-        csvFile.close();
+        csvFile << nodeId << "," << ctx.actualPosition.x << "," << ctx.actualPosition.y << ","
+                << ctx.rawPos.x << "," << ctx.rawPos.y << ","
+                << item.clamped.x << "," << item.clamped.y << ","
+                << item.som.x << "," << item.som.y << ","
+                << (aId + 1) << "\n";
     }
+    csvFile.close();
 }
-
 
 // ==========================================
 // 【Step 5】アソシエーション（接続実行と確認）
 // ==========================================
 
-// 【引数追加】どのアンカーが呼ばれたか判別するため anchorId を受け取る
-static void AssociateIndication(int anchorId, Ptr<LrWpanNetDevice> device, MlmeAssociateIndicationParams params) 
+static void AssociateIndication(int anchorId, Ptr<LrWpanNetDevice> device, MlmeAssociateIndicationParams params)
 {
     MlmeAssociateResponseParams assocRespParams;
     assocRespParams.m_extDevAddr = params.m_extDevAddr;
     assocRespParams.m_status = MacStatus::SUCCESS;
-    
-    // アドレスプールの初期化（最初の1回だけ実行）
-    if (g_coorNextShortAddress.find(anchorId) == g_coorNextShortAddress.end()) 
+
+    if (g_coorNextShortAddress.find(anchorId) == g_coorNextShortAddress.end())
     {
-        // アンカー0は0x1001～, アンカー1は0x2001～, アンカー2は0x3001～ という規則で開始値を設定
-        g_coorNextShortAddress[anchorId] = ((anchorId + 1) << 12) | 0x0001; 
+        g_coorNextShortAddress[anchorId] = ((anchorId + 1) << 12) | 0x0001;
     }
 
-    // 次のショートアドレスを割り当てて、プールの現在値を1進める
     uint16_t allocatedAddr = g_coorNextShortAddress[anchorId]++;
-    
+
     uint8_t buffer16MacAddr[2];
-    buffer16MacAddr[0] = (allocatedAddr >> 8) & 0xFF; // 上位バイト (例: 0x10)
-    buffer16MacAddr[1] = allocatedAddr & 0xFF;        // 下位バイト (例: 0x01)
-    
-    Mac16Address shortAddr; 
+    buffer16MacAddr[0] = (allocatedAddr >> 8) & 0xFF;
+    buffer16MacAddr[1] = allocatedAddr & 0xFF;
+
+    Mac16Address shortAddr;
     shortAddr.CopyFrom(buffer16MacAddr);
     assocRespParams.m_assocShortAddr = shortAddr;
 
     Simulator::ScheduleNow(&LrWpanMac::MlmeAssociateResponse, device->GetMac(), assocRespParams);
 }
 
-//再送処理へつなぐ可能性があるため state を受け取る
-static void AssociateConfirm(Ptr<NodeLocalState> state, Ptr<LrWpanNetDevice> device, MlmeAssociateConfirmParams params) 
+static void AssociateConfirm(Ptr<NodeLocalState> state, Ptr<LrWpanNetDevice> device, MlmeAssociateConfirmParams params)
 {
     uint32_t nodeId = device->GetNode()->GetId();
     double currentTime = Simulator::Now().GetSeconds();
 
-    if (params.m_status == MacStatus::SUCCESS) 
+    if (params.m_status == MacStatus::SUCCESS)
     {
-        if (g_nodeIsAssociated[nodeId]) 
+        if (g_nodeIsAssociated[nodeId])
         {
             return;
         }
 
-        g_nodeIsAssociated[nodeId] = true; 
+        g_nodeIsAssociated[nodeId] = true;
         g_associatedNodes++;
 
-        if (currentTime > g_lastAssociationTime) 
-        { 
-            g_lastAssociationTime = currentTime; 
+        if (currentTime > g_lastAssociationTime)
+        {
+            g_lastAssociationTime = currentTime;
         }
         g_lastAssocConfirmTime = currentTime;
         std::cout << currentTime << "s Node " << nodeId << " MLME-assoc: SUCCESS\n";
-    } 
-    else 
+    }
+    else
     {
-        std::cout << currentTime << "s Node " << nodeId 
+        std::cout << currentTime << "s Node " << nodeId
                   << " MLME-assoc: FAILED (Status: " << params.m_status << ")\n";
         RetryConnection(state, device);
     }
 }
 
-
 // ==========================================
 // シミュレーション結果出力およびメイン関数
 // ==========================================
 
-static void PrintSimulationResults(uint32_t totalNodes) 
+static void PrintSimulationResults(uint32_t totalNodes)
 {
-    std::cout << "\n=== COORDINATOR-AGGREGATED SOM METHOD SUMMARY ===\n";
-    std::cout << "Attempted: " << totalNodes << " | Success: " << g_associatedNodes << " (" << (g_associatedNodes * 100.0 / totalNodes) << "%)\n";
+    std::cout << "\n=== GLOBAL WEIGHTED SOM METHOD SUMMARY ===\n";
+    std::cout << "Exponent n: " << ENV_EXPONENT
+              << " | Noise: " << (g_useUniformNoise ? ("Uniform +/-" + std::to_string(g_uniformNoiseBoundDb) + "dB")
+                                                    : ("Normal sigma=" + std::to_string(g_shadowingStdDb) + "dB"))
+              << "\n";
+    std::cout << "Attempted: " << totalNodes << " | Success: " << g_associatedNodes
+              << " (" << (g_associatedNodes * 100.0 / totalNodes) << "%)\n";
     std::cout << "Completion Time: " << g_lastAssociationTime << "s | Total Packets: " << g_totalTxPackets << "\n";
-    
-    if (g_firstAssocScheduleTime >= 0.0 && g_lastAssocConfirmTime >= g_firstAssocScheduleTime) 
+
+    if (g_firstAssocScheduleTime >= 0.0 && g_lastAssocConfirmTime >= g_firstAssocScheduleTime)
     {
         double totalProcessSpan = g_lastAssocConfirmTime - g_firstAssocScheduleTime;
-        std::cout << "Total Association Process Span (First Request Schedule -> Last Confirm Success): " << totalProcessSpan << "s\n";
+        std::cout << "Total Association Process Span: " << totalProcessSpan << "s\n";
     }
 
-    if (g_positionSamples > 0) 
+    if (g_positionSamples > 0)
     {
-        std::cout << "Average Raw Position Error: " << (g_totalRawPositionError / g_positionSamples) << "m\n";
-        std::cout << "Average SOM Position Error: " << (g_totalSomPositionError / g_positionSamples) << "m\n";
+        double avgRaw = g_totalRawPositionError / g_positionSamples;
+        double avgClamp = g_totalClampedPositionError / g_positionSamples;
+        double avgSom = g_totalSomPositionError / g_positionSamples;
+        double impClamp = (1.0 - avgClamp / avgRaw) * 100.0;
+        double impSom = (1.0 - avgSom / avgRaw) * 100.0;
+
+        std::cout << "Average Raw Position Error:          " << avgRaw << "m\n";
+        std::cout << "Average Bias+Clamp Position Error:   " << avgClamp << "m (" << impClamp << "% vs Raw)\n";
+        std::cout << "Average Weighted SOM Position Error: " << avgSom << "m (" << impSom << "% vs Raw)\n";
     }
 }
 
-int main(int argc, char* argv[]) 
+int main(int argc, char* argv[])
 {
-    uint32_t numNodes = 10;
+    uint32_t numNodes = 50;
+    uint32_t seed = 3;
+    uint32_t run = 4;
+
     CommandLine cmd(__FILE__);
     cmd.AddValue("numNodes", "Number of nodes", numNodes);
-    cmd.AddValue("sigma", "Shadowing standard deviation in dB (tunnel noise)", g_shadowingStdDb);
+    cmd.AddValue("sigma", "Shadowing standard deviation in dB (Normal)", g_shadowingStdDb);
+    cmd.AddValue("useUniformNoise", "Use uniform +/-2dB noise (prior study condition)", g_useUniformNoise);
+    cmd.AddValue("uniformBound", "Uniform noise bound in dB", g_uniformNoiseBoundDb);
+    cmd.AddValue("somIter", "Number of SOM iterations", g_somIterations);
+    cmd.AddValue("somAlpha", "Initial learning rate for SOM", g_somLearningRate);
+    cmd.AddValue("somRange", "Gaussian sigma / neighbor range for SOM [m]", g_somNeighborRange);
+    cmd.AddValue("biasCorr", "Enable log-normal distance bias correction", g_enableBiasCorrection);
+    cmd.AddValue("domainClamp", "Enable triangle domain constraint", g_enableDomainClamp);
+    cmd.AddValue("weightedSom", "Enable distance-weighted SOM", g_enableWeightedSom);
+    cmd.AddValue("seed", "Random seed", seed);
+    cmd.AddValue("run", "Random run number", run);
+    cmd.AddValue("csvFile", "Output CSV file path (empty for default)", g_csvFileName);
+    cmd.AddValue("enablePcap", "Enable PCAP file generation", g_enablePcap);
     cmd.Parse(argc, argv);
 
     std::string nodeStr = std::to_string(numNodes) + "Node";
-    g_csvFileName = "CoordinatorSOM_position_results_" + nodeStr + ".csv";
-    std::string pcapPrefix = "CoordinatorSOM-lr-wpan-" + nodeStr;
+    if (g_csvFileName.empty())
+    {
+        g_csvFileName = "WeightedSOM_position_results_" + nodeStr + ".csv";
+    }
+    std::string pcapPrefix = "WeightedSOM-lr-wpan-" + nodeStr;
 
-    RngSeedManager::SetSeed(5); 
-    RngSeedManager::SetRun(4);
+    RngSeedManager::SetSeed(seed);
+    RngSeedManager::SetRun(run);
 
-    // SeedとRunの設定後に乱数生成器を初期化する（反復試行の再現性確保）
     g_rssiNoiseGenerator = CreateObject<NormalRandomVariable>();
+    g_uniformNoiseGenerator = CreateObject<UniformRandomVariable>();
 
     Config::SetDefault("ns3::LogDistancePropagationLossModel::ReferenceLoss", DoubleValue(ENV_REF_LOSS));
     Config::SetDefault("ns3::LogDistancePropagationLossModel::Exponent", DoubleValue(ENV_EXPONENT));
     GlobalValue::Bind("ChecksumEnabled", BooleanValue(true));
 
-    nodes.Create(numNodes); 
+    nodes.Create(numNodes);
     coordinators.Create(3);
-    const Vector coordA(0, 0, 0); 
-    const Vector coordB(50, 0, 0); 
-    const Vector coordC(25, 50, 0);
-    Vector coordPos[3] = {coordA, coordB, coordC};
 
     std::ofstream csvFileInit(g_csvFileName);
-    csvFileInit << "NodeID,ActualX,ActualY,RawEstimatedX,RawEstimatedY,SomEstimatedX,SomEstimatedY,AnchorID\n";
+    csvFileInit << "NodeID,ActualX,ActualY,RawX,RawY,ClampedX,ClampedY,SomX,SomY,AnchorID\n";
     csvFileInit.close();
 
     Ptr<ListPositionAllocator> coordAlloc = CreateObject<ListPositionAllocator>();
-    coordAlloc->Add(coordA); 
-    coordAlloc->Add(coordB); 
-    coordAlloc->Add(coordC);
+    for (int i = 0; i < 3; ++i)
+    {
+        coordAlloc->Add(COORD_POS[i]);
+    }
     MobilityHelper coordMobility;
     coordMobility.SetMobilityModel("ns3::ConstantPositionMobilityModel");
     coordMobility.SetPositionAllocator(coordAlloc);
     coordMobility.Install(coordinators);
 
-    //Seedの値によってノードの位置が変わるように、UniformRandomVariableを使って三角形内にランダム配置
     Ptr<UniformRandomVariable> uv = CreateObject<UniformRandomVariable>();
-    auto RandomPointInTriangle = [&](const Vector& a, const Vector& b, const Vector& c) 
-    {
+    auto RandomPointInTriangle = [&](const Vector& a, const Vector& b, const Vector& c) {
         double u = uv->GetValue(0.0, 1.0);
         double v = uv->GetValue(0.0, 1.0);
-        if (u + v > 1.0) 
-        { 
-            u = 1.0 - u; 
-            v = 1.0 - v; 
+        if (u + v > 1.0)
+        {
+            u = 1.0 - u;
+            v = 1.0 - v;
         }
-        return Vector(a.x + u * (b.x - a.x) + v * (c.x - a.x), a.y + u * (b.y - a.y) + v * (c.y - a.y), 0);
+        return Vector(a.x + u * (b.x - a.x) + v * (c.x - a.x),
+                      a.y + u * (b.y - a.y) + v * (c.y - a.y),
+                      0.0);
     };
 
     Ptr<ListPositionAllocator> nodePosAlloc = CreateObject<ListPositionAllocator>();
-    for (uint32_t i = 0; i < nodes.GetN(); ++i) 
+    for (uint32_t i = 0; i < nodes.GetN(); ++i)
     {
-        nodePosAlloc->Add(RandomPointInTriangle(coordA, coordB, coordC)); 
+        nodePosAlloc->Add(RandomPointInTriangle(COORD_POS[0], COORD_POS[1], COORD_POS[2]));
     }
 
     MobilityHelper nodeMobility;
@@ -810,72 +1039,73 @@ int main(int argc, char* argv[])
     NetDeviceContainer lrwpanDevices = lrWpanHelper.Install(nodes);
     lrwpanDevices.Add(lrWpanHelper.Install(coordinators));
 
-    lrWpanHelper.EnablePcapAll(pcapPrefix, true);
+    if (g_enablePcap)
+    {
+        lrWpanHelper.EnablePcapAll(pcapPrefix, true);
+    }
     Config::Connect("/NodeList/*/DeviceList/*/Mac/MacTx", MakeCallback(&MacTxCount));
 
-    for (uint32_t i = 0; i < nodes.GetN(); ++i) 
+    for (uint32_t i = 0; i < nodes.GetN(); ++i)
     {
         Ptr<LrWpanNetDevice> nodeDevice = DynamicCast<LrWpanNetDevice>(nodes.Get(i)->GetDevice(0));
         uint32_t nodeId = nodes.Get(i)->GetId();
 
-        // 【追加】ノードごとに独立したローカルメモリ空間（メモ帳）を生成
         Ptr<NodeLocalState> localState = Create<NodeLocalState>();
-
         g_nodeIsAssociated[nodeId] = false;
-        g_nodeRetryCounts[nodeId] = 0; 
+        g_nodeRetryCounts[nodeId] = 0;
 
         Mac64Address extAddr;
         uint8_t addrBuffer[8] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, static_cast<uint8_t>(i + 1)};
         extAddr.CopyFrom(addrBuffer);
         nodeDevice->GetMac()->SetExtendedAddress(extAddr);
-        // 実機環境の仕様に準拠するため、ノードへのショートアドレスの事前付与を廃止
 
-        // 【修正】各コールバック関数に、ノード固有の「メモ帳(localState)」を紐付けて（バインドして）渡す
         nodeDevice->GetMac()->SetMlmeScanConfirmCallback(MakeBoundCallback(&ScanConfirm, localState, nodeDevice));
         nodeDevice->GetMac()->SetMlmeAssociateConfirmCallback(MakeBoundCallback(&AssociateConfirm, localState, nodeDevice));
         nodeDevice->GetPhy()->SetPdDataIndicationCallback(MakeBoundCallback(&RecordPdDataIndication, localState, nodeId, nodeDevice->GetMac()));
         nodeDevice->GetMac()->SetMcpsDataIndicationCallback(MakeBoundCallback(&NodeDataIndication, nodeId, nodeDevice));
-     
+
         MlmeScanRequestParams scanParams;
-        scanParams.m_chPage = 0; 
-        scanParams.m_scanChannels = 0x0800; 
-        scanParams.m_scanDuration = 3; 
+        scanParams.m_chPage = 0;
+        scanParams.m_scanChannels = 0x0800;
+        scanParams.m_scanDuration = 3;
         scanParams.m_scanType = MLMESCAN_ACTIVE;
-        
-        Simulator::ScheduleWithContext(nodeId, Seconds(3) + MilliSeconds(i * 50), &LrWpanMac::MlmeScanRequest, nodeDevice->GetMac(), scanParams);
+
+        Simulator::ScheduleWithContext(nodeId, Seconds(3.0) + MilliSeconds(i * 50), &LrWpanMac::MlmeScanRequest, nodeDevice->GetMac(), scanParams);
     }
-    
-    for (uint32_t i = 0; i < coordinators.GetN(); ++i) 
+
+    for (uint32_t i = 0; i < coordinators.GetN(); ++i)
     {
         Ptr<LrWpanNetDevice> coorDevice = DynamicCast<LrWpanNetDevice>(coordinators.Get(i)->GetDevice(0));
-        coorDevice->GetMac()->SetMlmeAssociateIndicationCallback(MakeBoundCallback(&AssociateIndication, i, coorDevice));
-        coorDevice->GetMac()->SetMcpsDataIndicationCallback(MakeBoundCallback(&CoordinatorDataIndication, i, coorDevice));
+        coorDevice->GetMac()->SetMlmeAssociateIndicationCallback(MakeBoundCallback(&AssociateIndication, static_cast<int>(i), coorDevice));
+        coorDevice->GetMac()->SetMcpsDataIndicationCallback(MakeBoundCallback(&CoordinatorDataIndication, static_cast<int>(i), coorDevice));
 
-        uint8_t id = i + 1;
-        uint8_t addrBufferC[8] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, static_cast<uint8_t>(id)};
-        Mac64Address extAddrC; extAddrC.CopyFrom(addrBufferC);
+        uint8_t id = static_cast<uint8_t>(i + 1);
+        uint8_t addrBufferC[8] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, id};
+        Mac64Address extAddrC;
+        extAddrC.CopyFrom(addrBufferC);
         std::string sId = std::to_string(id);
         std::string shortAddrStr = sId + sId + ":" + sId + sId;
-        
+
         coorDevice->GetMac()->SetExtendedAddress(extAddrC);
         coorDevice->GetMac()->SetShortAddress(Mac16Address(shortAddrStr.c_str()));
 
         MlmeStartRequestParams params;
-        params.m_panCoor = true; 
+        params.m_panCoor = true;
         params.m_PanId = 0x0005;
-        params.m_bcnOrd = 15; 
-        params.m_sfrmOrd = 15; 
-        params.m_logCh = 11; 
-        Simulator::ScheduleWithContext(coorDevice->GetNode()->GetId(), Seconds(2), &LrWpanMac::MlmeStartRequest, coorDevice->GetMac(), params);
+        params.m_bcnOrd = 15;
+        params.m_sfrmOrd = 15;
+        params.m_logCh = 11;
+        Simulator::ScheduleWithContext(coorDevice->GetNode()->GetId(), Seconds(2.0), &LrWpanMac::MlmeStartRequest, coorDevice->GetMac(), params);
         coorDevice->GetMac()->m_macAssociationPermit = true;
 
-        Simulator::ScheduleWithContext(coorDevice->GetNode()->GetId(), Seconds(2.5) + MilliSeconds(i * 50), &BroadcastAnchorInfo, coorDevice, i, coordPos[i]);
-        Simulator::ScheduleWithContext(coorDevice->GetNode()->GetId(), Seconds(8.1) + MilliSeconds(i * 100), &CoordinatorExecuteSomAndSchedule, i, coorDevice);
+        Simulator::ScheduleWithContext(coorDevice->GetNode()->GetId(), Seconds(2.5) + MilliSeconds(i * 50), &BroadcastAnchorInfo, coorDevice, static_cast<int>(i), COORD_POS[i]);
     }
 
-    Simulator::Schedule(Seconds(24.9), &PrintSimulationResults, numNodes);
+    // 全50台の報告が揃ったタイミングで一括SOMを実行
+    Simulator::Schedule(Seconds(8.1), &ExecuteGlobalSomAndSchedule);
 
-    Simulator::Stop(Seconds(25));
+    Simulator::Schedule(Seconds(24.9), &PrintSimulationResults, numNodes);
+    Simulator::Stop(Seconds(25.0));
     Simulator::Run();
     Simulator::Destroy();
     return 0;
