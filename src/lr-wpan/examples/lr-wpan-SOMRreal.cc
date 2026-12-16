@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <limits>
 #include <map>
@@ -16,35 +17,166 @@
 #include <sstream>
 #include <vector>
 
+// ==========================================
+// 【Step 1-A】方式B：高さ・リンク種別カスタム伝搬損失モデル
+// ==========================================
+namespace ns3
+{
+
+class AgriculturalLinkLossModel : public PropagationLossModel
+{
+  public:
+    static TypeId GetTypeId()
+    {
+        static TypeId tid = TypeId("ns3::AgriculturalLinkLossModel")
+                                .SetParent<PropagationLossModel>()
+                                .SetGroupName("Propagation")
+                                .AddConstructor<AgriculturalLinkLossModel>();
+        return tid;
+    }
+
+    AgriculturalLinkLossModel()
+        : m_refLossDb(40.2),
+          m_coordHeightThresholdM(0.8),
+          m_coordGainDb(3.0),
+          m_childGainDb(0.0),
+          m_expC2C(2.6),
+          m_sigC2C(2.5),
+          m_expC2N(3.2),
+          m_sigC2N(3.0),
+          m_expN2N(3.8),
+          m_sigN2N(3.5),
+          m_enableShadowing(true),
+          m_enableTxCheckLog(false),
+          m_loggedCoordTx(false),
+          m_loggedChildTx(false)
+    {
+        m_shadowRng = CreateObject<NormalRandomVariable>();
+    }
+
+    void SetEnableShadowing(bool enable) { m_enableShadowing = enable; }
+    void SetEnableTxCheckLog(bool enable) { m_enableTxCheckLog = enable; }
+    void SetSigmaC2N(double sigmaDb) { m_sigC2N = sigmaDb; }
+    void SetRefLossDb(double refLossDb) { m_refLossDb = refLossDb; }
+
+    double GetExponentC2N() const { return m_expC2N; }
+    double GetSigmaC2N() const { return m_enableShadowing ? m_sigC2N : 0.0; }
+
+  private:
+    double DoCalcRxPower(double txPowerDbm,
+                         Ptr<MobilityModel> a,
+                         Ptr<MobilityModel> b) const override
+    {
+        bool txIsCoord = (a->GetPosition().z >= m_coordHeightThresholdM);
+        bool rxIsCoord = (b->GetPosition().z >= m_coordHeightThresholdM);
+
+        double gt = txIsCoord ? m_coordGainDb : m_childGainDb;
+        double gr = rxIsCoord ? m_coordGainDb : m_childGainDb;
+
+        double n = m_expC2N;
+        double sigma = m_sigC2N;
+        if (txIsCoord && rxIsCoord)
+        {
+            n = m_expC2C;
+            sigma = m_sigC2C;
+        }
+        else if (!txIsCoord && !rxIsCoord)
+        {
+            n = m_expN2N;
+            sigma = m_sigN2N;
+        }
+
+        if (m_enableTxCheckLog)
+        {
+            if (txIsCoord && !m_loggedCoordTx)
+            {
+                m_loggedCoordTx = true;
+                std::cout << "[PHY-CHECK] Observed Coordinator TX power = " << txPowerDbm
+                          << " dBm (Gt=" << gt << " dBi, z=" << a->GetPosition().z << " m)\n";
+            }
+            else if (!txIsCoord && !m_loggedChildTx)
+            {
+                m_loggedChildTx = true;
+                std::cout << "[PHY-CHECK] Observed Child TX power       = " << txPowerDbm
+                          << " dBm (Gt=" << gt << " dBi, z=" << a->GetPosition().z << " m)\n";
+            }
+        }
+
+        double dist = std::max(a->GetDistanceFrom(b), 1.0);
+        double pathLossDb = m_refLossDb + 10.0 * n * std::log10(dist);
+        double shadowDb = 0.0;
+        if (m_enableShadowing && sigma > 0.0)
+        {
+            shadowDb = m_shadowRng->GetValue(0.0, sigma * sigma);
+        }
+
+        return txPowerDbm + gt + gr - pathLossDb + shadowDb;
+    }
+
+    int64_t DoAssignStreams(int64_t stream) override
+    {
+        m_shadowRng->SetStream(stream);
+        return 1;
+    }
+
+    double m_refLossDb;
+    double m_coordHeightThresholdM;
+    double m_coordGainDb;
+    double m_childGainDb;
+    double m_expC2C;
+    double m_sigC2C;
+    double m_expC2N;
+    double m_sigC2N;
+    double m_expN2N;
+    double m_sigN2N;
+    bool m_enableShadowing;
+    bool m_enableTxCheckLog;
+    mutable bool m_loggedCoordTx;
+    mutable bool m_loggedChildTx;
+    Ptr<NormalRandomVariable> m_shadowRng;
+};
+
+NS_OBJECT_ENSURE_REGISTERED(AgriculturalLinkLossModel);
+
+} // namespace ns3
+
 using namespace ns3;
 using namespace ns3::lrwpan;
 
 NodeContainer nodes;
 NodeContainer coordinators;
 
-// 電波伝搬モデルの環境定数（先行研究と揃えて n = 3.0）
-static const double ENV_TX_POWER = 0.0;
-static const double ENV_REF_LOSS = 40.0;
-static const double ENV_EXPONENT = 3.0;
+// ==========================================
+// 方式B 物理層パラメータ定数
+// ==========================================
+static const uint32_t CHANNEL_NUM = 11;
+static const double COORD_HEIGHT_M = 1.5;
+static const double CHILD_HEIGHT_M = 0.15;
+static const double COORD_TX_POWER_DBM = 10.0;
+static const double CHILD_TX_POWER_DBM = 0.0;
+static const double COORD_ANTENNA_GAIN_DB = 3.0;
+static const double CHILD_ANTENNA_GAIN_DB = 0.0;
+static const double RX_SENSITIVITY_DBM = -95.0;
+static const double ENV_REF_LOSS = 40.2;
+static const double ENV_EXPONENT_C2N = 3.2;
 
-// 親機座標（1セル基礎検証：50m×50m三角形）
+// 親機座標（Step 1-A では 50m×50m 3親機を維持し、地上高 z = 1.5m を導入）
 static const Vector COORD_POS[3] = {
-    Vector(0.0, 0.0, 0.0),
-    Vector(50.0, 0.0, 0.0),
-    Vector(25.0, 50.0, 0.0)
+    Vector(0.0, 0.0, COORD_HEIGHT_M),
+    Vector(50.0, 0.0, COORD_HEIGHT_M),
+    Vector(25.0, 50.0, COORD_HEIGHT_M)
 };
 
-// シャドウイング設定（--useUniformNoise=true で先行研究の ±2dB 一様乱数も検証可能）
-static double g_shadowingStdDb = 2.75;
-static bool g_useUniformNoise = false;
-static double g_uniformNoiseBoundDb = 2.0;
-static Ptr<NormalRandomVariable> g_rssiNoiseGenerator;
-static Ptr<UniformRandomVariable> g_uniformNoiseGenerator;
+// 物理層シャドウイング設定
+static bool g_enablePhyShadowing = true;
+static double g_sigmaC2N = 3.0;
+static bool g_verifyLinks = true;
+static double g_somTriggerTime = 12.0;
 
-// SOMハイパーパラメータおよび改良機能のON/OFFスイッチ
+// 座標補正ハイパーパラメータおよびON/OFFスイッチ
 static int g_somIterations = 20;
 static double g_somLearningRate = 0.4;
-static double g_somNeighborRange = 12.0; // ガウシアン重みの基準幅 σ_g [m]（旧SOM時は近傍半径）
+static double g_somNeighborRange = 12.0;
 static bool g_enableBiasCorrection = true;
 static bool g_enableDomainClamp = true;
 static bool g_enableWeightedSom = true;
@@ -59,12 +191,13 @@ struct NodeLocalState : public SimpleRefCount<NodeLocalState>
 
 // シミュレーション評価用のグローバル変数
 static std::string g_csvFileName;
-static bool g_enablePcap = true;
+static bool g_enablePcap = false; // 検証効率化のため既定false（必要時 --enablePcap=true）
 static uint32_t g_associatedNodes = 0;
 static double g_lastAssociationTime = 0.0;
 static uint32_t g_totalTxPackets = 0;
 
 static uint32_t g_positionSamples = 0;
+static uint32_t g_lateRetryNodes = 0;
 static double g_totalRawPositionError = 0.0;
 static double g_totalClampedPositionError = 0.0;
 static double g_totalSomPositionError = 0.0;
@@ -138,6 +271,92 @@ struct NodeContext
 static std::map<uint32_t, NodeContext> g_nodeContexts;
 
 // ==========================================
+// Step 1-A 検証用：方式Bの4種リンク到達距離チェック
+// ==========================================
+static void VerifyMethodBLinkBudget()
+{
+    Ptr<AgriculturalLinkLossModel> testModel = CreateObject<AgriculturalLinkLossModel>();
+    testModel->SetEnableShadowing(g_enablePhyShadowing);
+    testModel->SetSigmaC2N(g_sigmaC2N);
+    testModel->AssignStreams(9999);
+
+    Ptr<ConstantPositionMobilityModel> txMob = CreateObject<ConstantPositionMobilityModel>();
+    Ptr<ConstantPositionMobilityModel> rxMob = CreateObject<ConstantPositionMobilityModel>();
+
+    struct LinkSpec
+    {
+        const char* name;
+        double txPower;
+        double zTx;
+        double zRx;
+    };
+
+    LinkSpec specs[4] = {
+        {"Coord <-> Coord (1.5m->1.5m) ", COORD_TX_POWER_DBM, COORD_HEIGHT_M, COORD_HEIGHT_M},
+        {"Coord ->  Child (1.5m->0.15m)", COORD_TX_POWER_DBM, COORD_HEIGHT_M, CHILD_HEIGHT_M},
+        {"Child ->  Coord (0.15m->1.5m)", CHILD_TX_POWER_DBM, CHILD_HEIGHT_M, COORD_HEIGHT_M},
+        {"Child <-> Child (0.15->0.15m)", CHILD_TX_POWER_DBM, CHILD_HEIGHT_M, CHILD_HEIGHT_M},
+    };
+
+    const double testDists[7] = {15.0, 20.0, 25.0, 30.0, 50.0, 100.0, 150.0};
+    const int N_SAMPLES = 1000;
+
+    std::cout << "\n=== [Step 1-A LINK VERIFICATION] Method B Empirical Rx Rate (Rx >= "
+              << RX_SENSITIVITY_DBM << " dBm, Shadowing=" << (g_enablePhyShadowing ? "ON" : "OFF")
+              << ") ===\n";
+    std::cout << std::left << std::setw(31) << "Link Type";
+    for (double d : testDists)
+    {
+        std::ostringstream oss;
+        oss << static_cast<int>(d) << "m";
+        std::cout << std::right << std::setw(8) << oss.str();
+    }
+    std::cout << "\n" << std::string(87, '-') << "\n";
+
+    for (const auto& sp : specs)
+    {
+        std::cout << std::left << std::setw(31) << sp.name;
+        for (double d : testDists)
+        {
+            txMob->SetPosition(Vector(0.0, 0.0, sp.zTx));
+            rxMob->SetPosition(Vector(d, 0.0, sp.zRx));
+            int ok = 0;
+            for (int k = 0; k < N_SAMPLES; ++k)
+            {
+                double rxDbm = testModel->CalcRxPower(sp.txPower, txMob, rxMob);
+                if (rxDbm >= RX_SENSITIVITY_DBM)
+                {
+                    ok++;
+                }
+            }
+            double pct = (ok * 100.0) / N_SAMPLES;
+            std::ostringstream oss;
+            oss << std::fixed << std::setprecision(0) << pct << "%";
+            std::cout << std::right << std::setw(8) << oss.str();
+        }
+        std::cout << "\n";
+    }
+    std::cout << std::string(87, '-') << "\n\n";
+}
+
+// ==========================================
+// PHY 送信電力・受信感度設定ヘルパ
+// ==========================================
+static void ApplyPhyConfig(Ptr<LrWpanNetDevice> dev, double txPowerDbm, double rxSensDbm)
+{
+    //PHY PIB属性 phyTransmitPower を正式更新（チャネル切替等で 0 dBm に戻るのを防止）
+    PhyPibAttributes pib;
+    int8_t pwrInt = static_cast<int8_t>(std::round(txPowerDbm));
+    pib.phyTransmitPower = static_cast<uint8_t>(pwrInt & 0x3F);
+    dev->GetPhy()->PlmeSetAttributeRequest(phyTransmitPower, &pib);
+
+    LrWpanSpectrumValueHelper svh;
+    Ptr<SpectrumValue> txPsd = svh.CreateTxPowerSpectralDensity(txPowerDbm, CHANNEL_NUM);
+    dev->GetPhy()->SetTxPowerSpectralDensity(txPsd);
+    dev->GetPhy()->SetRxSensitivity(rxSensDbm);
+}
+
+// ==========================================
 // 補助関数群（測距・三辺測量・領域制約・バイアス補正）
 // ==========================================
 
@@ -148,40 +367,25 @@ static double Distance2d(const Vector& a, const Vector& b)
     return std::sqrt(dx * dx + dy * dy);
 }
 
+// 【Step 1-A 変更】擬似ノイズを削除し、方式Bの物理層実測RSSI（親機→子機）から2D水平距離を逆算
 static double EstimateDistanceFromRssi(int8_t rssi)
 {
-    double rssiAt1m = ENV_TX_POWER - ENV_REF_LOSS;
-    double noisyRssi = static_cast<double>(rssi);
+    double rssiAt1m = COORD_TX_POWER_DBM + COORD_ANTENNA_GAIN_DB + CHILD_ANTENNA_GAIN_DB - ENV_REF_LOSS;
+    double d3d = std::pow(10.0, (rssiAt1m - static_cast<double>(rssi)) / (10.0 * ENV_EXPONENT_C2N));
 
-    if (g_useUniformNoise && g_uniformNoiseGenerator != nullptr)
-    {
-        double noiseDb = g_uniformNoiseGenerator->GetValue(-g_uniformNoiseBoundDb, g_uniformNoiseBoundDb);
-        noisyRssi += noiseDb;
-    }
-    else if (g_shadowingStdDb > 0.0 && g_rssiNoiseGenerator != nullptr)
-    {
-        double variance = g_shadowingStdDb * g_shadowingStdDb;
-        double shadowingNoiseDb = g_rssiNoiseGenerator->GetValue(0.0, variance);
-        noisyRssi += shadowingNoiseDb;
-    }
-
-    return std::pow(10.0, (rssiAt1m - noisyRssi) / (10.0 * ENV_EXPONENT));
+    // 親機(1.5m)と子機(0.15m)の高低差 dz = 1.35m を差し引いて水平距離へ変換
+    double dz = COORD_HEIGHT_M - CHILD_HEIGHT_M;
+    return (d3d > dz) ? std::sqrt(d3d * d3d - dz * dz) : 0.0;
 }
 
-// 対数正規シャドウイングによる距離の過大評価バイアスを割り引く係数
+// 対数正規シャドウイングによる距離の過大評価バイアスを割り引く係数（方式Bの n=3.2, sigma=3.0dB に対応）
 static double GetBiasCorrectionFactor()
 {
-    if (!g_enableBiasCorrection)
+    if (!g_enableBiasCorrection || !g_enablePhyShadowing || g_sigmaC2N <= 0.0)
     {
         return 1.0;
     }
-    // 一様乱数 [-B, B] の標準偏差は B / sqrt(3)
-    double sigma = g_useUniformNoise ? (g_uniformNoiseBoundDb / std::sqrt(3.0)) : g_shadowingStdDb;
-    if (sigma <= 0.0)
-    {
-        return 1.0;
-    }
-    double k = (std::log(10.0) / (10.0 * ENV_EXPONENT)) * sigma;
+    double k = (std::log(10.0) / (10.0 * ENV_EXPONENT_C2N)) * g_sigmaC2N;
     return std::exp(-0.5 * k * k);
 }
 
@@ -265,7 +469,7 @@ static void MacTxCount(std::string context, Ptr<const Packet> packet)
     g_totalTxPackets++;
 }
 
-// 物理層フック：MAC層へ渡る前に生RSSI(dBm)を横取りして記録する
+// 物理層フック：MAC層へ渡る前に物理層シャドウイング込みの生RSSI(dBm)を記録
 static void RecordPdDataIndication(Ptr<NodeLocalState> state, uint32_t nodeId, Ptr<LrWpanMac> mac, uint32_t psduLength, Ptr<Packet> p, uint8_t lqi, int8_t rssi)
 {
     LrWpanMacHeader hdr;
@@ -276,7 +480,25 @@ static void RecordPdDataIndication(Ptr<NodeLocalState> state, uint32_t nodeId, P
         if (hdr.GetType() == LrWpanMacHeader::LRWPAN_MAC_BEACON &&
             hdr.GetSrcAddrMode() == LrWpanMacHeader::SHORTADDR)
         {
-            state->rssiTable[hdr.GetShortSrcAddr()] = rssi;
+            Mac16Address srcMac = hdr.GetShortSrcAddr();
+            state->rssiTable[srcMac] = rssi;
+
+            // 初回3件だけ実測RSSIと理論RSSI(親機+10dBm想定)を照合
+            static int rssiCheckCount = 0;
+            if (rssiCheckCount < 3 && g_nodeKnownAnchors[nodeId].count(srcMac))
+            {
+                rssiCheckCount++;
+                int aId = g_nodeKnownAnchors[nodeId][srcMac].id;
+                Ptr<MobilityModel> mob = nodes.Get(nodeId)->GetObject<MobilityModel>();
+                double d3d = std::max(mob->GetDistanceFrom(coordinators.Get(aId)->GetObject<MobilityModel>()), 1.0);
+                double expectedRssi = (COORD_TX_POWER_DBM + COORD_ANTENNA_GAIN_DB + CHILD_ANTENNA_GAIN_DB - ENV_REF_LOSS)
+                                      - 10.0 * ENV_EXPONENT_C2N * std::log10(d3d);
+                std::cout << "[RSSI-CHECK] Node " << nodeId << " <- Coord " << aId
+                          << " (d3d=" << std::fixed << std::setprecision(2) << d3d
+                          << "m): actual rssi=" << static_cast<int>(rssi)
+                          << " dBm, expected(+10dBm)=" << expectedRssi
+                          << " dBm, diff=" << (static_cast<double>(rssi) - expectedRssi) << " dB\n";
+            }
         }
     }
     mac->PdDataIndication(psduLength, p, lqi, rssi);
@@ -299,7 +521,7 @@ static void RetryConnection(Ptr<NodeLocalState> state, Ptr<LrWpanNetDevice> devi
     {
         g_nodeRetryCounts[nodeId]++;
         Ptr<UniformRandomVariable> uv = CreateObject<UniformRandomVariable>();
-        double backoff = uv->GetValue(1.0, 5.0);
+        double backoff = uv->GetValue(1.0, 4.0);
 
         std::cout << Simulator::Now().GetSeconds() << "s [Node " << nodeId
                   << "] App-Layer Retry (Attempt " << g_nodeRetryCounts[nodeId]
@@ -331,7 +553,7 @@ static void ScheduleCommandTimeout(Ptr<NodeLocalState> state, Ptr<LrWpanNetDevic
     }
 
     std::cout << Simulator::Now().GetSeconds() << "s [Node " << nodeId
-              << "] Schedule Command Timeout! Request/Command packet lost. Retrying...\n";
+              << "] Schedule Command Timeout! Retrying...\n";
 
     RetryConnection(state, device);
 }
@@ -405,7 +627,7 @@ static void NodeDataIndication(uint32_t nodeId, Ptr<LrWpanNetDevice> device, Mcp
                 }
 
                 std::cout << Simulator::Now().GetSeconds() << "s [Node " << nodeId
-                          << "] Received Schedule Command. Wait " << msg.delayMilliseconds << "ms relative time.\n";
+                          << "] Received Schedule Command. Wait " << msg.delayMilliseconds << "ms.\n";
 
                 Simulator::Schedule(MilliSeconds(msg.delayMilliseconds),
                                     &LrWpanMac::MlmeAssociateRequest, ctx.device->GetMac(), ctx.assocParams);
@@ -441,6 +663,7 @@ static void CoordinatorDataIndication(int anchorId, Ptr<LrWpanNetDevice> coorDev
         // 遅れて再送されてきた座標データに対する個別の即時スケジュール指示返信
         if (g_somExecuted[anchorId])
         {
+            g_lateRetryNodes++;
             double biasFactor = GetBiasCorrectionFactor();
             Vector pos = TrilateratePosition(msg.distToAnchor[0] * biasFactor,
                                              msg.distToAnchor[1] * biasFactor,
@@ -475,7 +698,7 @@ static void CoordinatorDataIndication(int anchorId, Ptr<LrWpanNetDevice> coorDev
 }
 
 // ==========================================
-// 【Step 2 & 3】ネットワーク探索と初期測位報告（二重乱数バグ修正済み）
+// 【Step 2 & 3】ネットワーク探索と初期測位報告
 // ==========================================
 
 static void ScanConfirm(Ptr<NodeLocalState> state, Ptr<LrWpanNetDevice> device, MlmeScanConfirmParams params)
@@ -494,7 +717,7 @@ static void ScanConfirm(Ptr<NodeLocalState> state, Ptr<LrWpanNetDevice> device, 
         return;
     }
 
-    // 【修正】各アンカーの推定距離を1回だけ算出し、最寄り親機選択と三辺測量の両方で使い回す
+    //各アンカーの推定距離を算出し、最寄り親機選択と三辺測量の両方で使い回す
     std::map<Mac16Address, double> macToDist;
     std::map<int, double> anchorDistances;
     for (auto const& [mac, rssi] : state->rssiTable)
@@ -573,7 +796,9 @@ static void ScanConfirm(Ptr<NodeLocalState> state, Ptr<LrWpanNetDevice> device, 
         Ptr<ConstantPositionMobilityModel> actualMobility = device->GetNode()->GetObject<ConstantPositionMobilityModel>();
         Vector actualPosition = actualMobility ? actualMobility->GetPosition() : Vector(0.0, 0.0, 0.0);
 
-        EventId timeoutEvent = Simulator::Schedule(Seconds(6.0), &ScheduleCommandTimeout, state, device);
+        // SOM起動時刻に合わせてタイムアウトを十分に確保
+        double timeoutSec = std::max(6.0, (g_somTriggerTime - Simulator::Now().GetSeconds()) + 3.0);
+        EventId timeoutEvent = Simulator::Schedule(Seconds(timeoutSec), &ScheduleCommandTimeout, state, device);
         g_nodeContexts[nodeId] = {device, assocParams, actualPosition, rawPos, anchorId, timeoutEvent};
 
         NodeReportMessage msg;
@@ -604,7 +829,7 @@ static void ScanConfirm(Ptr<NodeLocalState> state, Ptr<LrWpanNetDevice> device, 
 }
 
 // ==========================================
-// 【Step 4】全端末一括：バイアス補正 ＋ 領域制約 ＋ 重み付きSOM
+// 【Step 4】全端末一括：バイアス補正 ＋ 領域制約 ＋ 重み付き反復補正
 // ==========================================
 
 static void ExecuteGlobalSomAndSchedule()
@@ -619,11 +844,11 @@ static void ExecuteGlobalSomAndSchedule()
         uint32_t id;
         int anchorId;
         Mac16Address shortAddr;
-        Vector raw;           // 補正前の生三辺測量座標
-        Vector clamped;       // バイアス補正＋領域制約後の初期座標
-        Vector som;           // SOM更新中の座標
-        double corrDist[3];   // バイアス補正後のアンカー推定距離
-        double clampDist;     // 領域外から押し戻された距離（>0 なら外れ値候補）
+        Vector raw;
+        Vector clamped;
+        Vector som;
+        double corrDist[3];
+        double clampDist;
     };
 
     double biasFactor = GetBiasCorrectionFactor();
@@ -671,10 +896,11 @@ static void ExecuteGlobalSomAndSchedule()
         items.push_back(item);
     }
 
-    std::cout << "\n=== [Global Main Coordinator] Starting SOM with " << items.size()
+    std::cout << "\n=== [Global Main Coordinator] Starting Batch Correction at t="
+              << Simulator::Now().GetSeconds() << "s with " << items.size()
               << " nodes (Bias=" << g_enableBiasCorrection
               << ", Clamp=" << g_enableDomainClamp
-              << ", WeightedSOM=" << g_enableWeightedSom << ") ===" << std::endl;
+              << ", Weighted=" << g_enableWeightedSom << ") ===\n";
 
     int maxIter = g_somIterations;
     double initAlpha = g_somLearningRate;
@@ -921,13 +1147,16 @@ static void AssociateConfirm(Ptr<NodeLocalState> state, Ptr<LrWpanNetDevice> dev
 
 static void PrintSimulationResults(uint32_t totalNodes)
 {
-    std::cout << "\n=== GLOBAL WEIGHTED SOM METHOD SUMMARY ===\n";
-    std::cout << "Exponent n: " << ENV_EXPONENT
-              << " | Noise: " << (g_useUniformNoise ? ("Uniform +/-" + std::to_string(g_uniformNoiseBoundDb) + "dB")
-                                                    : ("Normal sigma=" + std::to_string(g_shadowingStdDb) + "dB"))
+    std::cout << "\n=== STEP 1-A (METHOD B PHY) SUMMARY ===\n";
+    std::cout << "PHY Model: Method B (Coord +10dBm/+3dBi z=1.5m, Child 0dBm/0dBi z=0.15m, RxSens="
+              << RX_SENSITIVITY_DBM << "dBm)\n";
+    std::cout << "C2N Exponent: " << ENV_EXPONENT_C2N
+              << " | PHY Shadowing: " << (g_enablePhyShadowing ? ("ON (sigma=" + std::to_string(g_sigmaC2N) + "dB)") : "OFF")
               << "\n";
     std::cout << "Attempted: " << totalNodes << " | Success: " << g_associatedNodes
               << " (" << (g_associatedNodes * 100.0 / totalNodes) << "%)\n";
+    std::cout << "Batch Correction Samples: " << g_positionSamples
+              << " | Late Retry Replies: " << g_lateRetryNodes << "\n";
     std::cout << "Completion Time: " << g_lastAssociationTime << "s | Total Packets: " << g_totalTxPackets << "\n";
 
     if (g_firstAssocScheduleTime >= 0.0 && g_lastAssocConfirmTime >= g_firstAssocScheduleTime)
@@ -958,15 +1187,16 @@ int main(int argc, char* argv[])
 
     CommandLine cmd(__FILE__);
     cmd.AddValue("numNodes", "Number of nodes", numNodes);
-    cmd.AddValue("sigma", "Shadowing standard deviation in dB (Normal)", g_shadowingStdDb);
-    cmd.AddValue("useUniformNoise", "Use uniform +/-2dB noise (prior study condition)", g_useUniformNoise);
-    cmd.AddValue("uniformBound", "Uniform noise bound in dB", g_uniformNoiseBoundDb);
-    cmd.AddValue("somIter", "Number of SOM iterations", g_somIterations);
-    cmd.AddValue("somAlpha", "Initial learning rate for SOM", g_somLearningRate);
-    cmd.AddValue("somRange", "Gaussian sigma / neighbor range for SOM [m]", g_somNeighborRange);
+    cmd.AddValue("enablePhyShadowing", "Enable physical-layer log-normal shadowing", g_enablePhyShadowing);
+    cmd.AddValue("sigmaC2N", "Coord-Child shadowing std dev in dB", g_sigmaC2N);
+    cmd.AddValue("verifyLinks", "Run Method B link budget verification before sim", g_verifyLinks);
+    cmd.AddValue("somTime", "Trigger time [s] for global batch correction", g_somTriggerTime);
+    cmd.AddValue("somIter", "Number of correction iterations", g_somIterations);
+    cmd.AddValue("somAlpha", "Initial learning rate", g_somLearningRate);
+    cmd.AddValue("somRange", "Gaussian sigma / neighbor range [m]", g_somNeighborRange);
     cmd.AddValue("biasCorr", "Enable log-normal distance bias correction", g_enableBiasCorrection);
     cmd.AddValue("domainClamp", "Enable triangle domain constraint", g_enableDomainClamp);
-    cmd.AddValue("weightedSom", "Enable distance-weighted SOM", g_enableWeightedSom);
+    cmd.AddValue("weightedSom", "Enable distance-weighted correction", g_enableWeightedSom);
     cmd.AddValue("seed", "Random seed", seed);
     cmd.AddValue("run", "Random run number", run);
     cmd.AddValue("csvFile", "Output CSV file path (empty for default)", g_csvFileName);
@@ -976,18 +1206,18 @@ int main(int argc, char* argv[])
     std::string nodeStr = std::to_string(numNodes) + "Node";
     if (g_csvFileName.empty())
     {
-        g_csvFileName = "WeightedSOM_position_results_" + nodeStr + ".csv";
+        g_csvFileName = "Step1A_MethodB_results_" + nodeStr + ".csv";
     }
-    std::string pcapPrefix = "WeightedSOM-lr-wpan-" + nodeStr;
+    std::string pcapPrefix = "Step1A-MethodB-lr-wpan-" + nodeStr;
 
     RngSeedManager::SetSeed(seed);
     RngSeedManager::SetRun(run);
 
-    g_rssiNoiseGenerator = CreateObject<NormalRandomVariable>();
-    g_uniformNoiseGenerator = CreateObject<UniformRandomVariable>();
+    if (g_verifyLinks)
+    {
+        VerifyMethodBLinkBudget();
+    }
 
-    Config::SetDefault("ns3::LogDistancePropagationLossModel::ReferenceLoss", DoubleValue(ENV_REF_LOSS));
-    Config::SetDefault("ns3::LogDistancePropagationLossModel::Exponent", DoubleValue(ENV_EXPONENT));
     GlobalValue::Bind("ChecksumEnabled", BooleanValue(true));
 
     nodes.Create(numNodes);
@@ -1018,7 +1248,7 @@ int main(int argc, char* argv[])
         }
         return Vector(a.x + u * (b.x - a.x) + v * (c.x - a.x),
                       a.y + u * (b.y - a.y) + v * (c.y - a.y),
-                      0.0);
+                      CHILD_HEIGHT_M);
     };
 
     Ptr<ListPositionAllocator> nodePosAlloc = CreateObject<ListPositionAllocator>();
@@ -1032,9 +1262,18 @@ int main(int argc, char* argv[])
     nodeMobility.SetPositionAllocator(nodePosAlloc);
     nodeMobility.Install(nodes);
 
+    // 【Step 1-A】方式Bカスタム伝搬モデルをチャネルへ直接接続
+    Ptr<SingleModelSpectrumChannel> channel = CreateObject<SingleModelSpectrumChannel>();
+    Ptr<AgriculturalLinkLossModel> propModel = CreateObject<AgriculturalLinkLossModel>();
+    propModel->SetEnableShadowing(g_enablePhyShadowing);
+    propModel->SetSigmaC2N(g_sigmaC2N);
+    propModel->SetEnableTxCheckLog(true);
+    Ptr<ConstantSpeedPropagationDelayModel> delayModel = CreateObject<ConstantSpeedPropagationDelayModel>();
+    channel->AddPropagationLossModel(propModel);
+    channel->SetPropagationDelayModel(delayModel);
+
     LrWpanHelper lrWpanHelper;
-    lrWpanHelper.SetPropagationDelayModel("ns3::ConstantSpeedPropagationDelayModel");
-    lrWpanHelper.AddPropagationLossModel("ns3::LogDistancePropagationLossModel");
+    lrWpanHelper.SetChannel(channel);
 
     NetDeviceContainer lrwpanDevices = lrWpanHelper.Install(nodes);
     lrwpanDevices.Add(lrWpanHelper.Install(coordinators));
@@ -1045,10 +1284,13 @@ int main(int argc, char* argv[])
     }
     Config::Connect("/NodeList/*/DeviceList/*/Mac/MacTx", MakeCallback(&MacTxCount));
 
+    // 子機のPHY設定・コールバック・スキャン予約
     for (uint32_t i = 0; i < nodes.GetN(); ++i)
     {
         Ptr<LrWpanNetDevice> nodeDevice = DynamicCast<LrWpanNetDevice>(nodes.Get(i)->GetDevice(0));
         uint32_t nodeId = nodes.Get(i)->GetId();
+
+        ApplyPhyConfig(nodeDevice, CHILD_TX_POWER_DBM, RX_SENSITIVITY_DBM);
 
         Ptr<NodeLocalState> localState = Create<NodeLocalState>();
         g_nodeIsAssociated[nodeId] = false;
@@ -1073,9 +1315,12 @@ int main(int argc, char* argv[])
         Simulator::ScheduleWithContext(nodeId, Seconds(3.0) + MilliSeconds(i * 50), &LrWpanMac::MlmeScanRequest, nodeDevice->GetMac(), scanParams);
     }
 
+    // 親機のPHY設定・PAN起動・座標ブロードキャスト予約
     for (uint32_t i = 0; i < coordinators.GetN(); ++i)
     {
         Ptr<LrWpanNetDevice> coorDevice = DynamicCast<LrWpanNetDevice>(coordinators.Get(i)->GetDevice(0));
+        ApplyPhyConfig(coorDevice, COORD_TX_POWER_DBM, RX_SENSITIVITY_DBM);
+
         coorDevice->GetMac()->SetMlmeAssociateIndicationCallback(MakeBoundCallback(&AssociateIndication, static_cast<int>(i), coorDevice));
         coorDevice->GetMac()->SetMcpsDataIndicationCallback(MakeBoundCallback(&CoordinatorDataIndication, static_cast<int>(i), coorDevice));
 
@@ -1094,18 +1339,20 @@ int main(int argc, char* argv[])
         params.m_PanId = 0x0005;
         params.m_bcnOrd = 15;
         params.m_sfrmOrd = 15;
-        params.m_logCh = 11;
+        params.m_logCh = CHANNEL_NUM;
         Simulator::ScheduleWithContext(coorDevice->GetNode()->GetId(), Seconds(2.0), &LrWpanMac::MlmeStartRequest, coorDevice->GetMac(), params);
         coorDevice->GetMac()->m_macAssociationPermit = true;
+
+        // MlmeStartRequest 後のチャネル確定タイミングで +10 dBm を再適用
+        Simulator::ScheduleWithContext(coorDevice->GetNode()->GetId(), Seconds(2.1), &ApplyPhyConfig, coorDevice, COORD_TX_POWER_DBM, RX_SENSITIVITY_DBM);
 
         Simulator::ScheduleWithContext(coorDevice->GetNode()->GetId(), Seconds(2.5) + MilliSeconds(i * 50), &BroadcastAnchorInfo, coorDevice, static_cast<int>(i), COORD_POS[i]);
     }
 
-    // 全50台の報告が揃ったタイミングで一括SOMを実行
-    Simulator::Schedule(Seconds(8.1), &ExecuteGlobalSomAndSchedule);
+    Simulator::Schedule(Seconds(g_somTriggerTime), &ExecuteGlobalSomAndSchedule);
 
-    Simulator::Schedule(Seconds(24.9), &PrintSimulationResults, numNodes);
-    Simulator::Stop(Seconds(25.0));
+    Simulator::Schedule(Seconds(29.9), &PrintSimulationResults, numNodes);
+    Simulator::Stop(Seconds(30.0));
     Simulator::Run();
     Simulator::Destroy();
     return 0;
